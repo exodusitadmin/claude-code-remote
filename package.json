@@ -1,0 +1,34 @@
+{
+  "name": "claude-code-remote",
+  "version": "1.0.0",
+  "description": "Lightweight HTTP wrapper for the Claude Code CLI — session management and SSE streaming",
+  "main": "server.js",
+  "bin": {
+    "claude-code-remote": "./server.js"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "install-service": "node install.js"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "anthropic",
+    "remote",
+    "api",
+    "wrapper",
+    "sse",
+    "streaming"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.22.1"
+  },
+  "optionalDependencies": {
+    "node-windows": "^1.0.0-beta.8"
+  }
+}
