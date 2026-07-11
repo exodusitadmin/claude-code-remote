@@ -62,6 +62,12 @@ function detectCheckpoint(text) {
 const sessions = new Map();
 const MAX_EVENTS = 2000;
 
+// A single user turn in the CLI's stream-json input transport is one newline-
+// delimited JSON object of this shape.
+function streamJsonUserFrame(text) {
+  return JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+}
+
 /**
  * Create and register a new Claude Code CLI subprocess session.
  *
@@ -70,21 +76,33 @@ const MAX_EVENTS = 2000;
  * @param {string[]} [opts.extraArgs]    Extra CLI arguments passed to claude
  * @param {object}   [opts.env]          Extra environment variables
  * @param {'text'|'stream-json'} [opts.outputFormat='text']
+ * @param {string}   [opts.prompt]       Initial prompt delivered to the session
  */
-function createSession({ cwd, extraArgs = [], env = {}, outputFormat = 'text' } = {}) {
+function createSession({ cwd, extraArgs = [], env = {}, outputFormat = 'text', prompt } = {}) {
   const id   = randomUUID();
+  // The CLI's --output-format / --input-format / stream-json flags only take
+  // effect under --print (-p). Without -p the process starts an interactive TUI
+  // that expects a real terminal and exits immediately when driven over pipes.
+  //   stream-json → streaming JSON input transport: the session stays alive for
+  //                 multi-turn use; prompts/input are sent as JSON user messages.
+  //   text        → one-shot print mode: stdin is closed after the prompt so the
+  //                 CLI reads it, prints the result, and exits.
   const args = outputFormat === 'stream-json'
-    ? ['--output-format', 'stream-json', ...extraArgs]
-    : [...extraArgs];
+    ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...extraArgs]
+    : ['-p', '--output-format', 'text', ...extraArgs];
 
+  const isWin = process.platform === 'win32';
   let proc;
   try {
     proc = spawn(CLAUDE, args, {
-      stdio:    ['pipe', 'pipe', 'pipe'],
-      cwd:      cwd ?? process.cwd(),
-      env:      { ...process.env, ...env },
-      shell:    false,
-      detached: false,
+      stdio:       ['pipe', 'pipe', 'pipe'],
+      cwd:         cwd ?? process.cwd(),
+      env:         { ...process.env, ...env },
+      // On Windows the `claude` launcher is a .cmd/.ps1 shim that CreateProcess
+      // cannot execute directly (spawn → ENOENT); a shell is required to run it.
+      shell:       isWin,
+      windowsHide: true,
+      detached:    false,
     });
   } catch (err) {
     throw new Error(`spawn failed: ${err.message}`);
@@ -176,6 +194,17 @@ function createSession({ cwd, extraArgs = [], env = {}, outputFormat = 'text' } 
     emit({ type: 'error', message, code: err.code });
   });
 
+  // Deliver the initial prompt using the transport for this session's mode.
+  if (typeof prompt === 'string' && prompt.length) {
+    if (outputFormat === 'stream-json') proc.stdin.write(streamJsonUserFrame(prompt));
+    else                                proc.stdin.write(prompt + '\n');
+  }
+  // text/`-p` is one-shot: close stdin so the CLI reads the prompt and runs.
+  // stream-json keeps stdin open to accept further turns via POST /input.
+  if (outputFormat !== 'stream-json') {
+    try { proc.stdin.end(); } catch (_) {}
+  }
+
   sessions.set(id, session);
   return session;
 }
@@ -222,12 +251,9 @@ app.post('/sessions', auth, (req, res) => {
   const { cwd, extraArgs, env, outputFormat, prompt } = req.body ?? {};
   let session;
   try {
-    session = createSession({ cwd, extraArgs, env, outputFormat });
+    session = createSession({ cwd, extraArgs, env, outputFormat, prompt });
   } catch (err) {
     return res.status(500).json({ error: err.message });
-  }
-  if (typeof prompt === 'string' && prompt.length) {
-    session.proc.stdin.write(prompt + '\n');
   }
   res.status(201).json(sessionView(session));
 });
@@ -291,7 +317,10 @@ app.post('/sessions/:id/input', auth, (req, res) => {
   if (typeof text !== 'string') return res.status(400).json({ error: '"text" (string) is required' });
 
   try {
-    s.proc.stdin.write(newline ? text + '\n' : text);
+    // stream-json sessions consume newline-delimited JSON user messages; a bare
+    // string would not be parsed as a turn. text sessions get the raw bytes.
+    if (s.outputFormat === 'stream-json') s.proc.stdin.write(streamJsonUserFrame(text));
+    else                                  s.proc.stdin.write(newline ? text + '\n' : text);
     if (s.status === 'waiting_input') {
       s.status     = 'active';
       s.checkpoint = null;
